@@ -1,10 +1,13 @@
 package com.example.mycamera
 
 import android.Manifest
+import android.app.AlertDialog
 import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.os.Bundle
 import android.provider.MediaStore
 import android.view.Gravity
@@ -48,6 +51,8 @@ class MainActivity : ComponentActivity() {
 
         val bottom = FrameLayout(this)
         bottom.addView(shutter, FrameLayout.LayoutParams(220, 220, Gravity.CENTER))
+        bottom.addView(textButton("ⓘ") { cameraInfo() },
+            FrameLayout.LayoutParams(180, 180, Gravity.START or Gravity.CENTER_VERTICAL))
         bottom.addView(textButton("⟲") { flip() },
             FrameLayout.LayoutParams(180, 180, Gravity.END or Gravity.CENTER_VERTICAL))
 
@@ -99,6 +104,22 @@ class MainActivity : ComponentActivity() {
             override fun onImageSaved(result: ImageCapture.OutputFileResults) = toast("Сохранено")
             override fun onError(e: ImageCaptureException) = toast("Ошибка: ${e.message}")
         })
+    }
+
+    private fun cameraInfo() {
+        val manager = getSystemService(CameraManager::class.java)
+        val key = CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS
+        val info = StringBuilder()
+        for (id in manager.cameraIdList) {
+            val c = manager.getCameraCharacteristics(id)
+            info.append("Камера $id: ${c.get(key)?.joinToString()}\n")
+            for (p in c.physicalCameraIds) {
+                val f = manager.getCameraCharacteristics(p).get(key)?.joinToString()
+                info.append("   внутри $p: $f\n")
+            }
+        }
+        AlertDialog.Builder(this)
+            .setMessage(info).setPositiveButton("OK", null).show()
     }
 
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
