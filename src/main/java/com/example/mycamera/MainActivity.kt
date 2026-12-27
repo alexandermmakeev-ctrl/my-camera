@@ -5,23 +5,28 @@ import android.content.ContentValues
 import android.content.Intent
 import android.content.ActivityNotFoundException
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Bundle
+import android.app.AlertDialog
+import android.app.ProgressDialog
 import android.provider.MediaStore
 import android.util.Rational
 import android.util.Size
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.widget.ImageView
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
@@ -47,6 +52,9 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.io.IOException
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -78,14 +86,13 @@ class MainActivity : ComponentActivity() {
     private var isCinematicOn = false
     private var latestPhotoUri: Uri? = null
     private val thumbnailExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val aiExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private lateinit var sanaModelDownloader: SanaModelDownloader
+    private var aiProgressDialog: ProgressDialog? = null
 
     private val permission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) startCamera() else toast("Нужен доступ к камере")
-        }
-
-        private fun primaryLens() = backLenses.minByOrNull {
-            abs(it.equivalentFocalLength - 24f)
         }
 
     private val photoPicker =
@@ -100,6 +107,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.statusBarColor = Color.rgb(10, 12, 15)
         window.navigationBarColor = Color.rgb(10, 12, 15)
+        sanaModelDownloader = SanaModelDownloader(this)
         latestPhotoUri = getPreferences(MODE_PRIVATE).getString(KEY_LATEST_PHOTO, null)?.let(Uri::parse)
         setContentView(createCameraScreen())
         latestPhotoUri?.let(::loadThumbnail)
@@ -112,6 +120,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        if (::sanaModelDownloader.isInitialized) sanaModelDownloader.cancel()
+        aiProgressDialog?.dismiss()
+        aiExecutor.shutdown()
         thumbnailExecutor.shutdown()
         super.onDestroy()
     }
@@ -649,6 +660,63 @@ class MainActivity : ComponentActivity() {
     private fun formatExposure(index: Int) =
         if (index > 0) "+$index" else index.toString()
 
+    private fun normalizeAiInput(file: File) {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            throw IOException("Не удалось прочитать снимок")
+        }
+        var sampleSize = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sampleSize > 1024) {
+            sampleSize *= 2
+        }
+        val bitmap = BitmapFactory.decodeFile(
+            file.absolutePath,
+            BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        ) ?: throw IOException("Не удалось подготовить снимок")
+        val orientation = ExifInterface(file.absolutePath).getAttributeInt(
+            ExifInterface.TAG_ORIENTATION,
+            ExifInterface.ORIENTATION_NORMAL
+        )
+        val transform = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> transform.setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> transform.setRotate(180f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> transform.setScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                transform.setRotate(90f)
+                transform.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_90 -> transform.setRotate(90f)
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                transform.setRotate(270f)
+                transform.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_ROTATE_270 -> transform.setRotate(270f)
+        }
+        val normalized = if (orientation == ExifInterface.ORIENTATION_NORMAL ||
+            orientation == ExifInterface.ORIENTATION_UNDEFINED
+        ) {
+            bitmap
+        } else {
+            BitmapFactory.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, transform, true)
+        }
+        try {
+            FileOutputStream(file, false).use { output ->
+                if (!normalized.compress(android.graphics.Bitmap.CompressFormat.JPEG, 95, output)) {
+                    throw IOException("Не удалось подготовить фото для модели")
+                }
+            }
+        } finally {
+            if (normalized !== bitmap) normalized.recycle()
+            bitmap.recycle()
+        }
+    }
+
+    private fun primaryLens() = backLenses.minByOrNull {
+        abs(it.equivalentFocalLength - 24f)
+    }
+
     private fun focusAt(x: Float, y: Float) {
         val point = previewView.meteringPointFactory.createPoint(x, y)
         val action = FocusMeteringAction.Builder(point)
@@ -701,14 +769,211 @@ class MainActivity : ComponentActivity() {
                             .putString(KEY_LATEST_PHOTO, uri.toString())
                             .apply()
                         loadThumbnail(uri)
+                        offerLocalEnhancement(uri)
+                    } else {
+                        toast("Фото сохранено, но не удалось открыть снимок для ИИ")
                     }
-                    toast("Фото сохранено")
                 }
 
                 override fun onError(error: ImageCaptureException) {
                     toast("Не удалось сохранить фото: ${error.message}")
                 }
             })
+    }
+
+    private fun offerLocalEnhancement(photoUri: Uri) {
+        val installedModel = sanaModelDownloader.installedModel()
+        if (installedModel != null) {
+            runLocalEnhancement(photoUri, installedModel)
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Офлайн-обработка")
+            .setMessage(
+                "Чтобы дорисовать детали без интернета, нужно один раз скачать модель " +
+                    "Sana 0.6B на несколько гигабайт. Оригинал останется без изменений."
+            )
+            .setPositiveButton("Скачать и обработать") { _, _ ->
+                downloadModelAndEnhance(photoUri)
+            }
+            .setNegativeButton("Не сейчас", null)
+            .show()
+    }
+
+    private fun downloadModelAndEnhance(photoUri: Uri) {
+        val dialog = ProgressDialog(this).apply {
+            setTitle("Скачивание ИИ-модели")
+            setMessage("Подключаемся к ModelScope…")
+            setProgressStyle(ProgressDialog.STYLE_HORIZONTAL)
+            max = 1000
+            setCancelable(true)
+            setOnCancelListener { sanaModelDownloader.cancel() }
+            show()
+        }
+        aiProgressDialog = dialog
+        sanaModelDownloader.download(object : SanaModelDownloader.Listener {
+            override fun onProgress(downloaded: Long, total: Long, currentFile: String) {
+                if (isFinishing || isDestroyed) return
+                dialog.max = 1000
+                dialog.progress = if (total > 0) {
+                    (downloaded * 1000 / total).toInt().coerceIn(0, 1000)
+                } else {
+                    0
+                }
+                dialog.setMessage(
+                    "${(downloaded / 1_000_000)} / ${(total / 1_000_000)} МБ\n" +
+                        currentFile.substringAfterLast('/')
+                )
+            }
+
+            override fun onComplete(modelDirectory: File) {
+                if (isFinishing || isDestroyed) return
+                dialog.dismiss()
+                runLocalEnhancement(photoUri, modelDirectory)
+            }
+
+            override fun onCancelled() {
+                if (isFinishing || isDestroyed) return
+                dialog.dismiss()
+                toast("Загрузка модели остановлена")
+            }
+
+            override fun onError(message: String) {
+                if (isFinishing || isDestroyed) return
+                dialog.dismiss()
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Не удалось скачать модель")
+                    .setMessage(message)
+                    .setPositiveButton("OK", null)
+                    .show()
+            }
+        })
+    }
+
+    private fun runLocalEnhancement(photoUri: Uri, modelDirectory: File) {
+        val dialog = ProgressDialog(this).apply {
+            setTitle("ИИ дорисовывает детали")
+            setMessage("Обработка идёт полностью на телефоне. Это может занять несколько минут.")
+            setProgressStyle(ProgressDialog.STYLE_SPINNER)
+            setCancelable(false)
+            show()
+        }
+        aiProgressDialog = dialog
+        aiExecutor.execute {
+            val input = File(cacheDir, "ai-input-${System.currentTimeMillis()}.jpg")
+            val output = File(cacheDir, "ai-output-${System.currentTimeMillis()}.jpg")
+            var keepOutput = false
+            try {
+                val source = contentResolver.openInputStream(photoUri)
+                    ?: throw IOException("Не удалось открыть оригинал")
+                source.use { inputStream ->
+                    input.outputStream().use { outputStream -> inputStream.copyTo(outputStream) }
+                }
+                normalizeAiInput(input)
+                if (!LocalPhotoAi.generate(
+                    modelDirectory,
+                    input,
+                    output,
+                    DEFAULT_AI_PROMPT
+                ) || !output.isFile || output.length() == 0L) {
+                    throw IOException("Модель не смогла обработать это фото")
+                }
+                keepOutput = true
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) {
+                        output.delete()
+                        return@runOnUiThread
+                    }
+                    dialog.dismiss()
+                    showAiResult(photoUri, output)
+                }
+            } catch (error: Exception) {
+                output.delete()
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        dialog.dismiss()
+                        AlertDialog.Builder(this)
+                            .setTitle("Не удалось обработать фото")
+                            .setMessage(
+                                "${error.message ?: "Неизвестная ошибка"}\n\n" +
+                                    "Проверь, что на устройстве достаточно свободной памяти."
+                            )
+                            .setPositiveButton("OK", null)
+                            .show()
+                    }
+                }
+            } finally {
+                input.delete()
+                if (!keepOutput) output.delete()
+            }
+        }
+    }
+
+    private fun showAiResult(originalUri: Uri, generatedFile: File) {
+        val image = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setBackgroundColor(Color.rgb(12, 14, 17))
+            setImageBitmap(BitmapFactory.decodeFile(generatedFile.absolutePath))
+            layoutParams = LinearLayout.LayoutParams(-1, dp(420))
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("ИИ-версия · исходник сохранён")
+            .setView(image)
+            .setPositiveButton("Сохранить ИИ-версию", null)
+            .setNegativeButton("Готово") { _, _ -> generatedFile.delete() }
+            .setNeutralButton("Оригинал", null)
+            .create()
+        var showingOriginal = false
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                try {
+                    showingOriginal = !showingOriginal
+                    val bitmap = if (showingOriginal) {
+                        contentResolver.loadThumbnail(originalUri, Size(dp(900), dp(900)), null)
+                    } else {
+                        BitmapFactory.decodeFile(generatedFile.absolutePath)
+                    }
+                    image.setImageBitmap(bitmap)
+                    dialog.getButton(AlertDialog.BUTTON_NEUTRAL).text =
+                        if (showingOriginal) "ИИ-версия" else "Оригинал"
+                } catch (error: IOException) {
+                    toast("Не удалось показать оригинал: ${error.message}")
+                }
+            }
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                saveAiResult(generatedFile)
+                dialog.dismiss()
+            }
+        }
+        dialog.setOnDismissListener { generatedFile.delete() }
+        dialog.show()
+    }
+
+    private fun saveAiResult(generatedFile: File) {
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "AI_${System.currentTimeMillis()}.jpg")
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/MyCamera")
+        }
+        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: run {
+                toast("Не удалось сохранить ИИ-версию")
+                return
+            }
+        try {
+            val destination = contentResolver.openOutputStream(uri)
+                ?: throw IOException("Не удалось открыть файл для записи")
+            FileInputStream(generatedFile).use { input ->
+                destination.use { output -> input.copyTo(output) }
+            }
+            latestPhotoUri = uri
+            getPreferences(MODE_PRIVATE).edit().putString(KEY_LATEST_PHOTO, uri.toString()).apply()
+            loadThumbnail(uri)
+            toast("ИИ-версия сохранена рядом с оригиналом")
+        } catch (error: IOException) {
+            contentResolver.delete(uri, null, null)
+            toast("Не удалось сохранить ИИ-версию: ${error.message}")
+        }
     }
 
     private fun loadThumbnail(uri: Uri) {
@@ -819,6 +1084,9 @@ class MainActivity : ComponentActivity() {
         const val FLASH_TORCH = 3
         const val FLASH_MODE_COUNT = 4
         const val TAG = "MainActivity"
+        const val DEFAULT_AI_PROMPT =
+            "Enhance this original photograph with realistic fine details and natural texture. " +
+                "Preserve the subject identity, composition, colors, and lighting. Do not add or remove objects."
         val accent = Color.rgb(126, 181, 220)
         val secondaryText = Color.rgb(151, 158, 165)
     }
