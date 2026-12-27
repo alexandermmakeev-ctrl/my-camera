@@ -2,164 +2,253 @@ package com.example.mycamera
 
 import android.Manifest
 import android.content.ContentValues
+import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.drawable.GradientDrawable
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureRequest
+import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
+import android.util.Rational
+import android.util.Size
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
-import androidx.camera.core.resolutionselector.AspectRatioStrategy
-import androidx.camera.core.resolutionselector.ResolutionSelector
-import androidx.camera.view.LifecycleCameraController
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.io.IOException
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalCamera2Interop::class)
 class MainActivity : ComponentActivity() {
-    private lateinit var camera: LifecycleCameraController
+    private lateinit var previewView: PreviewView
     private lateinit var zoomValue: TextView
     private lateinit var zoomSeekBar: SeekBar
+    private lateinit var lensRow: LinearLayout
+    private lateinit var formatRow: LinearLayout
+    private lateinit var galleryButton: ImageView
     private lateinit var flashButton: TextView
-    private lateinit var cinematicToggle: TextView
+    private lateinit var stabilizationButton: TextView
+    private lateinit var gridOverlay: GridOverlay
     private lateinit var cinematicOverlay: View
-    private lateinit var cinematicBars: LinearLayout
-    private lateinit var wideButton: TextView
-    private lateinit var mainButton: TextView
-    private lateinit var teleButton: TextView
-    private lateinit var formatFourThree: TextView
-    private lateinit var formatSixteenNine: TextView
-    private var isFrontCamera = false
-    private var isFlashOn = false
-    private var isCinematic = false
-    private var isSixteenNine = false
+    private lateinit var exposureLabel: TextView
+    private lateinit var exposureSeekBar: SeekBar
+    private var provider: ProcessCameraProvider? = null
+    private var boundCamera: Camera? = null
+    private var previewUseCase: Preview? = null
+    private var imageCapture: ImageCapture? = null
+    private var backLenses: List<Lens> = emptyList()
+    private var selectedLensId: String? = null
+    private var selectedFormat = CaptureFormat.FOUR_THREE
+    private var flashMode = FLASH_OFF
+    private var isTorchOn = false
+    private var isStabilizationOn = false
+    private var isGridOn = false
+    private var isCinematicOn = false
+    private var latestPhotoUri: Uri? = null
+    private val thumbnailExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
     private val permission =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-            if (it) {
-                camera.bindToLifecycle(this)
-                refreshControls()
-            } else {
-                toast("Нужен доступ к камере")
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) startCamera() else toast("Нужен доступ к камере")
+        }
+
+        private fun primaryLens() = backLenses.minByOrNull {
+            abs(it.equivalentFocalLength - 24f)
+        }
+
+    private val photoPicker =
+        registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+            if (uri != null) {
+                latestPhotoUri = uri
+                loadThumbnail(uri)
             }
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        camera = LifecycleCameraController(this).apply {
-            imageCaptureMode = ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
-        }
+        window.statusBarColor = Color.rgb(10, 12, 15)
+        window.navigationBarColor = Color.rgb(10, 12, 15)
+        latestPhotoUri = getPreferences(MODE_PRIVATE).getString(KEY_LATEST_PHOTO, null)?.let(Uri::parse)
         setContentView(createCameraScreen())
+        latestPhotoUri?.let(::loadThumbnail)
 
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            camera.bindToLifecycle(this)
-            refreshControls()
+            startCamera()
         } else {
             permission.launch(Manifest.permission.CAMERA)
         }
     }
 
+    override fun onDestroy() {
+        thumbnailExecutor.shutdown()
+        super.onDestroy()
+    }
+
+    private fun startCamera() {
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
+        cameraProviderFuture.addListener({
+            try {
+                provider = cameraProviderFuture.get()
+                discoverBackLenses()
+                val primary = primaryLens()
+                bindCamera(primary?.selector ?: CameraSelector.DEFAULT_BACK_CAMERA, primary?.id)
+            } catch (error: ExecutionException) {
+                toast("Не удалось запустить камеру: ${error.cause?.message ?: error.message}")
+            } catch (error: InterruptedException) {
+                Thread.currentThread().interrupt()
+                toast("Запуск камеры прерван")
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun discoverBackLenses() {
+        val manager = getSystemService(android.hardware.camera2.CameraManager::class.java)
+        backLenses = provider?.availableCameraInfos.orEmpty().mapNotNull { info ->
+            val camera2Info = Camera2CameraInfo.from(info)
+            val cameraId = camera2Info.cameraId
+            val characteristics = manager.getCameraCharacteristics(cameraId)
+            if (characteristics.get(CameraCharacteristics.LENS_FACING) !=
+                CameraCharacteristics.LENS_FACING_BACK
+            ) {
+                return@mapNotNull null
+            }
+            val focalLength = characteristics.get(
+                CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS
+            )?.firstOrNull() ?: return@mapNotNull null
+            val sensorWidth = characteristics.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                ?.width ?: return@mapNotNull null
+            val equivalentFocalLength = focalLength * 36f / sensorWidth
+            Lens(
+                id = cameraId,
+                equivalentFocalLength = equivalentFocalLength,
+                selector = selectorForCameraId(cameraId)
+            )
+        }.distinctBy { it.id }.sortedBy { it.equivalentFocalLength }
+
+        selectedLensId = primaryLens()?.id
+        rebuildLensControls()
+    }
+
+    private fun selectorForCameraId(cameraId: String) =
+        CameraSelector.Builder()
+            .addCameraFilter { infos ->
+                infos.filter { Camera2CameraInfo.from(it).cameraId == cameraId }
+            }
+            .build()
+
     private fun createCameraScreen(): View {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(ink)
-        }
-        val preview = PreviewView(this).apply {
-            controller = camera
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        previewView = PreviewView(this).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
+            implementationMode = PreviewView.ImplementationMode.PERFORMANCE
+            setOnTouchListener { _, event ->
+                if (event.action == MotionEvent.ACTION_UP) {
+                    focusAt(event.x, event.y)
+                    performClick()
+                    true
+                } else {
+                    true
+                }
+            }
         }
-        val previewFrame = FrameLayout(this)
-        previewFrame.addView(preview, FrameLayout.LayoutParams(-1, -1))
+        root.addView(previewView, FrameLayout.LayoutParams(-1, -1))
 
         cinematicOverlay = View(this).apply {
-            setBackgroundColor(Color.argb(24, 222, 188, 143))
+            setBackgroundColor(Color.argb(24, 225, 180, 130))
             visibility = View.GONE
+            isClickable = false
         }
-        previewFrame.addView(cinematicOverlay, FrameLayout.LayoutParams(-1, -1))
-
-        cinematicBars = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            addView(View(this@MainActivity).apply { setBackgroundColor(Color.BLACK) },
-                LinearLayout.LayoutParams(-1, dp(22)))
-            addView(View(this@MainActivity), LinearLayout.LayoutParams(1, 0, 1f))
-            addView(View(this@MainActivity).apply { setBackgroundColor(Color.BLACK) },
-                LinearLayout.LayoutParams(-1, dp(22)))
-        }
-        previewFrame.addView(cinematicBars, FrameLayout.LayoutParams(-1, -1))
-        previewFrame.addView(createHeader(), FrameLayout.LayoutParams(-1, dp(84), Gravity.TOP))
-        root.addView(previewFrame, LinearLayout.LayoutParams(-1, 0, 1f))
-        root.addView(createControls(), LinearLayout.LayoutParams(-1, -2))
+        root.addView(cinematicOverlay, FrameLayout.LayoutParams(-1, -1))
+        gridOverlay = GridOverlay().apply { visibility = View.GONE; isClickable = false }
+        root.addView(gridOverlay, FrameLayout.LayoutParams(-1, -1))
+        root.addView(createTopBar(), FrameLayout.LayoutParams(-1, dp(64), Gravity.TOP))
+        root.addView(createCameraDock(), FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         return root
     }
 
-    private fun createHeader(): View {
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+    private fun createTopBar(): View {
+        val bar = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(22), dp(12), dp(22), dp(8))
+            setPadding(dp(18), dp(10), dp(18), dp(6))
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.argb(168, 7, 13, 20), Color.TRANSPARENT)
+                intArrayOf(Color.argb(158, 8, 10, 13), Color.TRANSPARENT)
             )
         }
-        val title = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        val title = TextView(this).apply {
+            text = "СЕВЕР  ·  ФОТО"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            letterSpacing = 0.08f
         }
-        title.addView(label("❄  СЕВЕР", 14f, snow, true))
-        title.addView(label("ЗИМНЯЯ КАМЕРА  ·  ФОТО", 10f, whiteMuted))
-        header.addView(title, LinearLayout.LayoutParams(0, -2, 1f))
-        flashButton = pillButton("⚡", "Вспышка") {
-            val hasFlash = camera.cameraInfo?.hasFlashUnit() == true
-            if (!hasFlash) {
-                toast("На этой камере нет вспышки")
-            } else {
-                isFlashOn = !isFlashOn
-                camera.enableTorch(isFlashOn)
-                updateFlashButton()
-            }
+        bar.addView(title, LinearLayout.LayoutParams(0, -2, 1f))
+        flashButton = iconButton("⚡", "Вспышка") { cycleFlashMode() }
+        bar.addView(flashButton, LinearLayout.LayoutParams(dp(44), dp(44)))
+        val gridButton = iconButton("▦", "Сетка") {
+            isGridOn = !isGridOn
+            gridOverlay.visibility = if (isGridOn) View.VISIBLE else View.GONE
         }
-        header.addView(flashButton, LinearLayout.LayoutParams(dp(54), dp(42)))
-        return header
+        bar.addView(gridButton, LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+            marginStart = dp(8)
+        })
+        return bar
     }
 
-    private fun createControls(): View {
-        val panel = LinearLayout(this).apply {
+    private fun createCameraDock(): View {
+        val dock = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(16))
+            setPadding(dp(16), dp(14), dp(16), dp(18))
             background = GradientDrawable().apply {
-                setColor(panelColor)
+                setColor(Color.rgb(14, 17, 21))
                 cornerRadii = floatArrayOf(dp(24).toFloat(), dp(24).toFloat(),
                     dp(24).toFloat(), dp(24).toFloat(), 0f, 0f, 0f, 0f)
             }
         }
 
-        val zoomTitle = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        zoomTitle.addView(label("ЭКВИВАЛЕНТ, ММ", 10f, whiteMuted, true),
+        val zoomHeader = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        zoomHeader.addView(label("ЗУМ", 10f, secondaryText, true),
             LinearLayout.LayoutParams(0, -2, 1f))
-        zoomValue = label("24 мм", 20f, snow, true)
-        zoomTitle.addView(zoomValue)
-        panel.addView(zoomTitle)
+        zoomValue = label("24 мм", 15f, Color.WHITE, true)
+        zoomHeader.addView(zoomValue)
+        dock.addView(zoomHeader)
 
         zoomSeekBar = SeekBar(this).apply {
-            max = sliderSteps
-            progressTintList = ColorStateList.valueOf(snow)
-            thumbTintList = ColorStateList.valueOf(Color.WHITE)
-            progressBackgroundTintList = ColorStateList.valueOf(Color.rgb(59, 73, 87))
+            max = SLIDER_STEPS
+            progressTintList = android.content.res.ColorStateList.valueOf(accent)
+            thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+            progressBackgroundTintList =
+                android.content.res.ColorStateList.valueOf(Color.rgb(57, 61, 66))
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     if (fromUser) setZoomFromSlider(progress)
@@ -169,104 +258,470 @@ class MainActivity : ComponentActivity() {
                 override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
             })
         }
-        panel.addView(zoomSeekBar, LinearLayout.LayoutParams(-1, dp(32)))
-        panel.addView(ZoomTickMarks(this), LinearLayout.LayoutParams(-1, dp(12)))
+        dock.addView(zoomSeekBar, LinearLayout.LayoutParams(-1, dp(34)))
 
-        val lensRow = LinearLayout(this).apply {
+        val lensScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            setPadding(0, dp(2), 0, dp(10))
+        }
+        lensRow = LinearLayout(this).apply {
             gravity = Gravity.CENTER
-            setPadding(0, dp(4), 0, dp(8))
         }
-        wideButton = lensButton("0.6×", "ШИРИК") { chooseZoom(0.6f) }
-        mainButton = lensButton("1×", "ОСНОВА") { chooseZoom(1f) }
-        teleButton = lensButton("2×", "ТЕЛЕ") { chooseZoom(2f) }
-        lensRow.addView(wideButton, LinearLayout.LayoutParams(0, dp(48), 1f).apply {
-            marginEnd = dp(8)
-        })
-        lensRow.addView(mainButton, LinearLayout.LayoutParams(0, dp(48), 1f).apply {
-            marginEnd = dp(8)
-        })
-        lensRow.addView(teleButton, LinearLayout.LayoutParams(0, dp(48), 1f))
-        panel.addView(lensRow)
-
-        val settingsRow = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        settingsRow.addView(label("ФОРМАТ", 10f, whiteMuted, true),
-            LinearLayout.LayoutParams(0, -2, 1f))
-        formatFourThree = formatButton("4:3") { setCaptureFormat(false) }
-        formatSixteenNine = formatButton("16:9") { setCaptureFormat(true) }
-        settingsRow.addView(formatFourThree, LinearLayout.LayoutParams(dp(64), dp(34)).apply {
-            marginEnd = dp(6)
-        })
-        settingsRow.addView(formatSixteenNine, LinearLayout.LayoutParams(dp(64), dp(34)))
-        panel.addView(settingsRow)
-
-        val cinematicRow = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(10), 0, dp(8))
-            setOnClickListener { setCinematic(!isCinematic) }
-        }
-        val cinematicCopy = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        cinematicCopy.addView(label("ЭФФЕКТ «КИНО»", 12f, white, true))
-        cinematicCopy.addView(label("Тёплый предпросмотр и широкие рамки", 10f, whiteMuted))
-        cinematicRow.addView(cinematicCopy, LinearLayout.LayoutParams(0, -2, 1f))
-        cinematicToggle = label("КИНО", 10f, white, true).apply {
-            gravity = Gravity.CENTER
-            background = roundBackground(Color.rgb(44, 54, 66), dp(20))
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-        }
-        cinematicRow.addView(cinematicToggle)
-        panel.addView(cinematicRow)
+        lensScroll.addView(lensRow)
+        dock.addView(lensScroll)
 
         val shutterRow = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(2), 0, dp(2))
+            setPadding(dp(4), dp(2), dp(4), dp(8))
         }
-        val flipButton = pillButton("↻", "Камера") { flip() }
-        shutterRow.addView(flipButton, LinearLayout.LayoutParams(dp(58), dp(58)))
-        shutterRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        val shutter = FrameLayout(this).apply {
-            background = roundBackground(Color.WHITE, dp(48)).also {
-                it.setStroke(dp(3), snow)
+        galleryButton = ImageView(this).apply {
+            contentDescription = "Открыть последнее фото или галерею"
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = roundBackground(Color.rgb(39, 43, 48), dp(12))
+            clipToOutline = true
+            setImageResource(android.R.drawable.ic_menu_gallery)
+            setOnClickListener {
+                if (latestPhotoUri == null) photoPicker.launch("image/*") else openLatestPhoto()
             }
-            setPadding(dp(6), dp(6), dp(6), dp(6))
-            setOnClickListener { takePhoto() }
-            contentDescription = "Сделать фото"
         }
-        shutter.addView(View(this).apply {
-            background = roundBackground(Color.WHITE, dp(40))
-            setBackgroundColor(Color.WHITE)
-        }, FrameLayout.LayoutParams(-1, -1))
-        shutterRow.addView(shutter, LinearLayout.LayoutParams(dp(72), dp(72)))
+        shutterRow.addView(galleryButton, LinearLayout.LayoutParams(dp(48), dp(48)))
         shutterRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        shutterRow.addView(label("ТОЛЬКО ФОТО", 9f, whiteMuted, true),
-            LinearLayout.LayoutParams(dp(74), -2))
-        panel.addView(shutterRow)
-        return panel
+        val shutter = View(this).apply {
+            background = roundBackground(Color.WHITE, dp(40)).also {
+                it.setStroke(dp(3), accent)
+            }
+            contentDescription = "Сделать фото"
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { takePhoto() }
+        }
+        shutterRow.addView(shutter, LinearLayout.LayoutParams(dp(66), dp(66)))
+        shutterRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        shutterRow.addView(iconButton("↻", "Переключить камеру") { flipCamera() },
+            LinearLayout.LayoutParams(dp(48), dp(48)))
+        dock.addView(shutterRow)
+
+        val divider = View(this).apply { setBackgroundColor(Color.rgb(43, 47, 52)) }
+        dock.addView(divider, LinearLayout.LayoutParams(-1, dp(1)))
+        dock.addView(createFormatRow(), LinearLayout.LayoutParams(-1, -2))
+
+        val toolsRow = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        toolsRow.addView(label("EV", 10f, secondaryText, true))
+        exposureLabel = label("0", 11f, Color.WHITE, true).apply {
+            gravity = Gravity.CENTER
+        }
+        toolsRow.addView(exposureLabel, LinearLayout.LayoutParams(dp(36), -2))
+        exposureSeekBar = SeekBar(this).apply {
+            max = 4
+            progress = 2
+            progressTintList = android.content.res.ColorStateList.valueOf(accent)
+            thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser) setExposure(progress)
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            })
+        }
+        toolsRow.addView(exposureSeekBar, LinearLayout.LayoutParams(0, dp(32), 1f))
+        stabilizationButton = toolButton("OIS") { toggleStabilization() }
+        toolsRow.addView(stabilizationButton, LinearLayout.LayoutParams(dp(50), dp(32)).apply {
+            marginStart = dp(8)
+        })
+        val cinemaButton = toolButton("Кино") { toggleCinematic() }
+        toolsRow.addView(cinemaButton, LinearLayout.LayoutParams(dp(58), dp(32)).apply {
+            marginStart = dp(6)
+        })
+        dock.addView(toolsRow)
+        return dock
     }
 
-    private fun lensButton(zoom: String, lens: String, action: () -> Unit) =
-        label("$zoom\n$lens", 11f, white).apply {
+    private fun createFormatRow(): View {
+        val row = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(9), 0, dp(7))
+        }
+        row.addView(label("ФОРМАТ", 9f, secondaryText, true),
+            LinearLayout.LayoutParams(dp(62), -2))
+        val scroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
+        formatRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        scroll.addView(formatRow)
+        row.addView(scroll, LinearLayout.LayoutParams(0, dp(34), 1f))
+        rebuildFormatControls()
+        return row
+    }
+
+    private fun rebuildFormatControls() {
+        if (!::formatRow.isInitialized) return
+        formatRow.removeAllViews()
+        CaptureFormat.entries.forEachIndexed { index, format ->
+            val button = toolButton(format.label) { setFormat(format) }
+            button.background = roundBackground(
+                if (format == selectedFormat) accent else Color.rgb(35, 39, 44),
+                dp(14)
+            )
+            formatRow.addView(button, LinearLayout.LayoutParams(
+                if (format.label == "16:9") dp(56) else dp(48), dp(32)
+            ).apply {
+                if (index > 0) marginStart = dp(6)
+            })
+        }
+    }
+
+    private fun rebuildLensControls() {
+        if (!::lensRow.isInitialized) return
+        lensRow.removeAllViews()
+        val lenses = backLenses
+        if (lenses.isEmpty()) return
+
+        val primary = primaryLens() ?: return
+        val distinctOpticalLenses = lenses.filter { lens ->
+            lens.id == primary.id || abs(lens.equivalentFocalLength - primary.equivalentFocalLength) > 3f
+        }
+        if (distinctOpticalLenses.size > 1) {
+            distinctOpticalLenses.forEachIndexed { index, lens ->
+                val ratio = lens.equivalentFocalLength / primary.equivalentFocalLength
+                val factor = if (ratio < 0.8f) "ШИРИК" else if (ratio > 1.4f) "ТЕЛЕ" else "ОСНОВА"
+                val text = "${formatFactor(ratio)}×  $factor"
+                val button = toolButton(text) { selectLens(lens) }
+                lensRow.addView(button, LinearLayout.LayoutParams(-2, dp(34)).apply {
+                    if (index > 0) marginStart = dp(6)
+                })
+            }
+        } else {
+            listOf(0.6f, 1f, 2f).forEachIndexed { index, ratio ->
+                val button = toolButton("${formatFactor(ratio)}×") { chooseZoom(ratio) }
+                lensRow.addView(button, LinearLayout.LayoutParams(dp(62), dp(34)).apply {
+                    if (index > 0) marginStart = dp(6)
+                })
+            }
+        }
+    }
+
+    private fun bindCamera(
+        selector: CameraSelector,
+        lensId: String? = selectedLensId,
+        allowFallback: Boolean = true
+    ) {
+        val cameraProvider = provider ?: return
+        val oldPreview = previewUseCase
+        val oldCapture = imageCapture
+        if (oldPreview != null) cameraProvider.unbind(oldPreview)
+        if (oldCapture != null) cameraProvider.unbind(oldCapture)
+        previewUseCase = null
+        imageCapture = null
+        boundCamera = null
+
+        val preview = Preview.Builder().build().apply {
+            setSurfaceProvider(previewView.surfaceProvider)
+        }
+        val capture = ImageCapture.Builder()
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .build()
+        capture.setCropAspectRatio(selectedFormat.ratio)
+
+        try {
+            val activeCamera = cameraProvider.bindToLifecycle(this, selector, preview, capture)
+            previewUseCase = preview
+            imageCapture = capture
+            boundCamera = activeCamera
+            selectedLensId = lensId
+            isStabilizationOn = false
+            isTorchOn = false
+            flashMode = FLASH_OFF
+            configureCameraControls()
+            updateFlashButton()
+            updateZoomFromCamera()
+            updateExposureRange()
+            updateStabilizationAvailability()
+        } catch (error: IllegalArgumentException) {
+            toast("Этот объектив сейчас недоступен")
+            if (allowFallback) {
+                val primary = primaryLens()
+                bindCamera(
+                    primary?.selector ?: CameraSelector.DEFAULT_BACK_CAMERA,
+                    primary?.id,
+                    allowFallback = false
+                )
+            }
+        } catch (error: IllegalStateException) {
+            toast("Камера занята другим приложением")
+        }
+    }
+
+    private fun configureCameraControls() {
+        imageCapture?.flashMode = when (flashMode) {
+            FLASH_AUTO -> ImageCapture.FLASH_MODE_AUTO
+            FLASH_ON -> ImageCapture.FLASH_MODE_ON
+            else -> ImageCapture.FLASH_MODE_OFF
+        }
+        boundCamera?.cameraControl?.enableTorch(isTorchOn)
+    }
+
+    private fun selectLens(lens: Lens) {
+        if (lens.id == selectedLensId) return
+        bindCamera(lens.selector, lens.id)
+    }
+
+    private fun chooseZoom(requested: Float) {
+        val state = boundCamera?.cameraInfo?.zoomState?.value ?: return
+        val ratio = requested.coerceIn(state.minZoomRatio, state.maxZoomRatio)
+        boundCamera?.cameraControl?.setZoomRatio(ratio)
+        zoomSeekBar.progress = ((ratio - state.minZoomRatio) /
+            (state.maxZoomRatio - state.minZoomRatio).coerceAtLeast(0.01f) *
+            SLIDER_STEPS).roundToInt().coerceIn(0, SLIDER_STEPS)
+        updateZoomLabel(ratio)
+        if (ratio != requested) toast("Зум ограничен возможностями объектива")
+    }
+
+    private fun setZoomFromSlider(progress: Int) {
+        val state = boundCamera?.cameraInfo?.zoomState?.value ?: return
+        val ratio = state.minZoomRatio +
+            (state.maxZoomRatio - state.minZoomRatio) * progress / SLIDER_STEPS.toFloat()
+        boundCamera?.cameraControl?.setZoomRatio(ratio)
+        updateZoomLabel(ratio)
+    }
+
+    private fun updateZoomFromCamera() {
+        val state = boundCamera?.cameraInfo?.zoomState?.value ?: return
+        zoomSeekBar.progress = ((state.zoomRatio - state.minZoomRatio) /
+            (state.maxZoomRatio - state.minZoomRatio).coerceAtLeast(0.01f) *
+            SLIDER_STEPS).roundToInt().coerceIn(0, SLIDER_STEPS)
+        updateZoomLabel(state.zoomRatio)
+    }
+
+    private fun updateZoomLabel(zoomRatio: Float) {
+        val selectedLens = backLenses.firstOrNull { it.id == selectedLensId }
+        val baseFocalLength = backLenses.minByOrNull {
+            abs(it.equivalentFocalLength - 24f)
+        }?.equivalentFocalLength ?: 24f
+        val physicalFocalLength = selectedLens?.equivalentFocalLength ?: baseFocalLength
+        zoomValue.text = "${(physicalFocalLength * zoomRatio).roundToInt()} мм"
+    }
+
+    private fun setFormat(format: CaptureFormat) {
+        selectedFormat = format
+        imageCapture?.setCropAspectRatio(format.ratio)
+        rebuildFormatControls()
+    }
+
+    private fun cycleFlashMode() {
+        if (boundCamera?.cameraInfo?.hasFlashUnit() != true) {
+            toast("На этой камере нет вспышки")
+            return
+        }
+        if (isTorchOn) {
+            isTorchOn = false
+            flashMode = FLASH_OFF
+        } else {
+            flashMode = (flashMode + 1) % FLASH_MODE_COUNT
+            isTorchOn = flashMode == FLASH_TORCH
+        }
+        configureCameraControls()
+        updateFlashButton()
+    }
+
+    private fun updateFlashButton() {
+        flashButton.text = when {
+            isTorchOn -> "☀"
+            flashMode == FLASH_AUTO -> "A"
+            flashMode == FLASH_ON -> "⚡"
+            else -> "ϟ"
+        }
+        flashButton.background = roundBackground(
+            if (isTorchOn) accent else Color.argb(145, 22, 25, 29), dp(16)
+        )
+    }
+
+    private fun toggleStabilization() {
+        val activeCamera = boundCamera ?: return
+        val stabilizationModes = activeCamera.cameraInfo.let {
+            Camera2CameraInfo.from(it).getCameraCharacteristic(
+                CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION
+            )
+        }
+        val supportsOis = stabilizationModes?.contains(
+            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+        ) == true
+        if (!supportsOis) {
+            toast("Оптическая стабилизация недоступна на этом объективе")
+            return
+        }
+
+        val requestedState = !isStabilizationOn
+        val options = CaptureRequestOptions.Builder()
+            .setCaptureRequestOption(
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                if (requestedState) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+            )
+            .build()
+        val update = Camera2CameraControl.from(activeCamera.cameraControl)
+            .addCaptureRequestOptions(options)
+        update.addListener({
+            try {
+                update.get()
+                isStabilizationOn = requestedState
+                updateStabilizationButton()
+            } catch (error: ExecutionException) {
+                toast("Не удалось изменить стабилизацию")
+            } catch (error: InterruptedException) {
+                Thread.currentThread().interrupt()
+                toast("Настройка стабилизации прервана")
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun updateStabilizationAvailability() {
+        val modes = boundCamera?.cameraInfo?.let {
+            Camera2CameraInfo.from(it).getCameraCharacteristic(
+                CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION
+            )
+        }
+        val available = modes?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
+        stabilizationButton.isEnabled = available
+        stabilizationButton.alpha = if (available) 1f else 0.4f
+        if (!available) isStabilizationOn = false
+        updateStabilizationButton()
+    }
+
+    private fun updateStabilizationButton() {
+        stabilizationButton.text = if (isStabilizationOn) "OIS ✓" else "OIS"
+        stabilizationButton.background = roundBackground(
+            if (isStabilizationOn) accent else Color.rgb(35, 39, 44), dp(14)
+        )
+    }
+
+    private fun updateExposureRange() {
+        val state = boundCamera?.cameraInfo?.exposureState ?: return
+        val range = state.exposureCompensationRange
+        exposureSeekBar.max = (range.upper - range.lower).coerceAtLeast(1)
+        val index = state.exposureCompensationIndex.coerceIn(range.lower, range.upper)
+        exposureSeekBar.progress = index - range.lower
+        exposureLabel.text = formatExposure(index)
+    }
+
+    private fun setExposure(progress: Int) {
+        val state = boundCamera?.cameraInfo?.exposureState ?: return
+        val range = state.exposureCompensationRange
+        val index = (range.lower + progress).coerceIn(range.lower, range.upper)
+        boundCamera?.cameraControl?.setExposureCompensationIndex(index)
+        exposureLabel.text = formatExposure(index)
+    }
+
+    private fun formatExposure(index: Int) =
+        if (index > 0) "+$index" else index.toString()
+
+    private fun focusAt(x: Float, y: Float) {
+        val point = previewView.meteringPointFactory.createPoint(x, y)
+        val action = FocusMeteringAction.Builder(point)
+            .setAutoCancelDuration(3, TimeUnit.SECONDS)
+            .build()
+        boundCamera?.cameraControl?.startFocusAndMetering(action)
+    }
+
+    private fun flipCamera() {
+        val currentFacing = boundCamera?.cameraInfo?.let {
+            Camera2CameraInfo.from(it).getCameraCharacteristic(CameraCharacteristics.LENS_FACING)
+        }
+        if (currentFacing == CameraCharacteristics.LENS_FACING_FRONT) {
+            val primary = primaryLens()
+            if (primary != null) {
+                bindCamera(primary.selector, primary.id)
+            } else {
+                bindCamera(CameraSelector.DEFAULT_BACK_CAMERA, null)
+            }
+        } else {
+            bindCamera(CameraSelector.DEFAULT_FRONT_CAMERA, null)
+        }
+    }
+
+    private fun toggleCinematic() {
+        isCinematicOn = !isCinematicOn
+        cinematicOverlay.visibility = if (isCinematicOn) View.VISIBLE else View.GONE
+    }
+
+    private fun takePhoto() {
+        val capture = imageCapture ?: run {
+            toast("Камера ещё запускается")
+            return
+        }
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_${System.currentTimeMillis()}")
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/MyCamera")
+        }
+        val options = ImageCapture.OutputFileOptions.Builder(
+            contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
+        ).build()
+        capture.takePicture(options, ContextCompat.getMainExecutor(this),
+            object : ImageCapture.OnImageSavedCallback {
+                override fun onImageSaved(result: ImageCapture.OutputFileResults) {
+                    val uri = result.savedUri
+                    if (uri != null) {
+                        latestPhotoUri = uri
+                        getPreferences(MODE_PRIVATE).edit()
+                            .putString(KEY_LATEST_PHOTO, uri.toString())
+                            .apply()
+                        loadThumbnail(uri)
+                    }
+                    toast("Фото сохранено")
+                }
+
+                override fun onError(error: ImageCaptureException) {
+                    toast("Не удалось сохранить фото: ${error.message}")
+                }
+            })
+    }
+
+    private fun loadThumbnail(uri: Uri) {
+        thumbnailExecutor.execute {
+            try {
+                val thumbnail = contentResolver.loadThumbnail(uri, Size(dp(64), dp(64)), null)
+                runOnUiThread { galleryButton.setImageBitmap(thumbnail) }
+            } catch (error: IOException) {
+                android.util.Log.w(TAG, "Не удалось загрузить превью фотографии", error)
+            }
+        }
+    }
+
+    private fun openLatestPhoto() {
+        val uri = latestPhotoUri ?: run {
+            photoPicker.launch("image/*")
+            return
+        }
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "image/*")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        if (intent.resolveActivity(packageManager) != null) {
+            startActivity(intent)
+        } else {
+            photoPicker.launch("image/*")
+        }
+    }
+
+    private fun toolButton(text: String, action: () -> Unit) =
+        label(text, 10f, Color.WHITE, true).apply {
             gravity = Gravity.CENTER
-            setLineSpacing(0f, 0.9f)
-            background = roundBackground(Color.rgb(31, 42, 54), dp(16))
+            background = roundBackground(Color.rgb(35, 39, 44), dp(14))
             setOnClickListener { action() }
         }
 
-    private fun formatButton(text: String, action: () -> Unit) =
-        label(text, 11f, white).apply {
-            gravity = Gravity.CENTER
-            background = roundBackground(Color.rgb(31, 42, 54), dp(14))
-            setOnClickListener { action() }
-        }
-
-    private fun pillButton(text: String, description: String, action: () -> Unit) =
-        label(text, 18f, white).apply {
+    private fun iconButton(text: String, description: String, action: () -> Unit) =
+        label(text, 17f, Color.WHITE).apply {
             gravity = Gravity.CENTER
             contentDescription = description
-            background = roundBackground(Color.argb(140, 27, 38, 51), dp(18))
+            background = roundBackground(Color.argb(145, 22, 25, 29), dp(16))
             setOnClickListener { action() }
         }
 
@@ -280,161 +735,62 @@ class MainActivity : ComponentActivity() {
             includeFontPadding = false
         }
 
-    private fun setZoomFromSlider(progress: Int) {
-        val state = camera.zoomState.value ?: return
-        val ratio = state.minZoomRatio +
-            (state.maxZoomRatio - state.minZoomRatio) * progress / sliderSteps.toFloat()
-        camera.setZoomRatio(ratio)
-        updateZoomLabels(ratio)
-    }
-
-    private fun chooseZoom(requested: Float) {
-        val state = camera.zoomState.value ?: return
-        val actual = requested.coerceIn(state.minZoomRatio, state.maxZoomRatio)
-        camera.setZoomRatio(actual)
-        zoomSeekBar.progress = ((actual - state.minZoomRatio) /
-            (state.maxZoomRatio - state.minZoomRatio).coerceAtLeast(0.01f) * sliderSteps)
-            .roundToInt().coerceIn(0, sliderSteps)
-        updateZoomLabels(actual)
-        if (actual != requested) toast("Этот объектив недоступен на устройстве")
-    }
-
-    private fun updateZoomLabels(ratio: Float) {
-        zoomValue.text = "${(24f * ratio).roundToInt()} мм"
-        val selected = when {
-            ratio < 0.82f -> 0
-            ratio < 1.5f -> 1
-            else -> 2
-        }
-        setLensSelected(wideButton, selected == 0)
-        setLensSelected(mainButton, selected == 1)
-        setLensSelected(teleButton, selected == 2)
-    }
-
-    private fun setLensSelected(button: TextView, selected: Boolean) {
-        button.background = roundBackground(
-            if (selected) Color.rgb(45, 80, 101) else Color.rgb(31, 42, 54),
-            dp(16)
-        ).also {
-            if (selected) it.setStroke(dp(1), snow)
-        }
-    }
-
-    private fun setCaptureFormat(wide: Boolean) {
-        isSixteenNine = wide
-        camera.imageCaptureResolutionSelector = ResolutionSelector.Builder()
-            .setAspectRatioStrategy(
-                if (wide) AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
-                else AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
-            )
-            .build()
-        updateFormatButtons()
-        toast(if (wide) "Формат фото 16:9" else "Формат фото 4:3")
-    }
-
-    private fun updateFormatButtons() {
-        formatFourThree.background = roundBackground(
-            if (!isSixteenNine) Color.rgb(45, 80, 101) else Color.rgb(31, 42, 54), dp(14)
-        )
-        formatSixteenNine.background = roundBackground(
-            if (isSixteenNine) Color.rgb(45, 80, 101) else Color.rgb(31, 42, 54), dp(14)
-        )
-    }
-
-    private fun setCinematic(enabled: Boolean) {
-        isCinematic = enabled
-        cinematicOverlay.visibility = if (enabled) View.VISIBLE else View.GONE
-        cinematicBars.visibility = if (enabled) View.VISIBLE else View.GONE
-        cinematicToggle.apply {
-            text = if (enabled) "ВКЛ" else "КИНО"
-            background = roundBackground(
-                if (enabled) Color.rgb(117, 79, 48) else Color.rgb(44, 54, 66),
-                dp(20)
-            )
-        }
-        toast(if (enabled) "Кинематографичный вид включён" else "Киноэффект выключен")
-    }
-
-    private fun updateFlashButton() {
-        flashButton.text = if (isFlashOn) "⚡" else "✧"
-        flashButton.background = roundBackground(
-            if (isFlashOn) Color.rgb(117, 79, 48) else Color.argb(140, 27, 38, 51),
-            dp(18)
-        )
-    }
-
-    private fun refreshControls() {
-        camera.zoomState.observe(this) { state ->
-            zoomSeekBar.progress = ((state.zoomRatio - state.minZoomRatio) /
-                (state.maxZoomRatio - state.minZoomRatio).coerceAtLeast(0.01f) * sliderSteps)
-                .roundToInt().coerceIn(0, sliderSteps)
-            updateZoomLabels(state.zoomRatio)
-        }
-        updateFlashButton()
-        updateFormatButtons()
-    }
-
-    private fun flip() {
-        isFrontCamera = !isFrontCamera
-        camera.cameraSelector = if (isFrontCamera) {
-            CameraSelector.DEFAULT_FRONT_CAMERA
-        } else {
-            CameraSelector.DEFAULT_BACK_CAMERA
-        }
-        isFlashOn = false
-        camera.enableTorch(false)
-        updateFlashButton()
-    }
-
-    private fun takePhoto() {
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_${System.currentTimeMillis()}")
-            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-            put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/MyCamera")
-        }
-        val options = ImageCapture.OutputFileOptions.Builder(
-            contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
-        ).build()
-        camera.takePicture(options, mainExecutor, object : ImageCapture.OnImageSavedCallback {
-            override fun onImageSaved(result: ImageCapture.OutputFileResults) = toast("Фото сохранено")
-            override fun onError(e: ImageCaptureException) = toast("Ошибка фото: ${e.message}")
-        })
-    }
-
     private fun roundBackground(color: Int, radius: Int) =
         GradientDrawable().apply {
             setColor(color)
             cornerRadius = radius.toFloat()
         }
 
+    private fun formatFactor(factor: Float) =
+        if (abs(factor - factor.roundToInt()) < 0.08f) factor.roundToInt().toString()
+        else String.format(java.util.Locale.US, "%.1f", factor)
+
     private fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
 
-    private fun toast(text: String) =
-        Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+    private fun toast(message: String) =
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
 
-    private inner class ZoomTickMarks(context: android.content.Context) : View(context) {
+    private inner class GridOverlay : View(this) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(105, 127, 145)
+            color = Color.argb(155, 255, 255, 255)
             strokeWidth = dp(1).toFloat()
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            val step = width / 30f
-            for (index in 0..30) {
-                val height = if (index % 5 == 0) dp(8).toFloat() else dp(4).toFloat()
-                val x = index * step
-                canvas.drawLine(x, 0f, x, height, paint)
+            for (division in 1..2) {
+                val x = width * division / 3f
+                val y = height * division / 3f
+                canvas.drawLine(x, 0f, x, height.toFloat(), paint)
+                canvas.drawLine(0f, y, width.toFloat(), y, paint)
             }
         }
     }
 
+    private data class Lens(
+        val id: String,
+        val equivalentFocalLength: Float,
+        val selector: CameraSelector
+    )
+
+    private enum class CaptureFormat(val label: String, val ratio: Rational) {
+        SIXTEEN_NINE("16:9", Rational(16, 9)),
+        FOUR_THREE("4:3", Rational(4, 3)),
+        SQUARE("1:1", Rational(1, 1)),
+        THREE_TWO("3:2", Rational(3, 2)),
+        TWO_ONE("2:1", Rational(2, 1))
+    }
+
     private companion object {
-        const val sliderSteps = 1000
-        val ink = Color.rgb(7, 12, 18)
-        val panelColor = Color.rgb(15, 23, 33)
-        val white = Color.rgb(245, 248, 250)
-        val whiteMuted = Color.rgb(153, 170, 184)
-        val snow = Color.rgb(170, 222, 247)
+        const val SLIDER_STEPS = 1000
+        const val KEY_LATEST_PHOTO = "latest_photo_uri"
+        const val FLASH_OFF = 0
+        const val FLASH_AUTO = 1
+        const val FLASH_ON = 2
+        const val FLASH_TORCH = 3
+        const val FLASH_MODE_COUNT = 4
+        const val TAG = "MainActivity"
+        val accent = Color.rgb(126, 181, 220)
+        val secondaryText = Color.rgb(151, 158, 165)
     }
 }
