@@ -74,7 +74,7 @@ class SanaModelDownloader(context: Context) {
                 if (!hasRequiredFiles(modelDirectory)) {
                     error("Модель скачана не полностью: отсутствуют необходимые файлы Sana")
                 }
-                File(modelDirectory, MODEL_MARKER).writeText("MNN/Sana-0.6B\n")
+                File(modelDirectory, MODEL_MARKER).writeText("$MODEL_ID\n")
                 mainHandler.post { listener.onComplete(modelDirectory) }
             } catch (error: InterruptedException) {
                 Thread.currentThread().interrupt()
@@ -88,13 +88,17 @@ class SanaModelDownloader(context: Context) {
     }
 
     private fun fetchFileList(): List<ModelFile> {
-        val url = URL("$MODEL_SCOPE_API/models/$MODEL_ID/repo/files?Revision=master&Recursive=1")
+        val url = URL("$MODEL_SCOPE_API/models/$MODEL_ID/repo/files?Recursive=1")
         val connection = url.openConnection() as HttpURLConnection
         connection.connectTimeout = CONNECT_TIMEOUT_MS
         connection.readTimeout = READ_TIMEOUT_MS
         connection.setRequestProperty("User-Agent", USER_AGENT)
+        connection.setRequestProperty("Accept", "application/json")
         try {
             val status = connection.responseCode
+            if (status == HttpURLConnection.HTTP_NOT_FOUND) {
+                error("Модель $MODEL_ID не найдена в ModelScope (HTTP 404)")
+            }
             if (status !in 200..299) error("ModelScope вернул HTTP $status")
             val response = connection.inputStream.bufferedReader().use { it.readText() }
             val files = JSONObject(response).optJSONObject("Data")?.optJSONArray("Files")
@@ -221,7 +225,7 @@ class SanaModelDownloader(context: Context) {
     }
 
     private companion object {
-        const val MODEL_ID = "MNN/Sana-0.6B"
+        const val MODEL_ID = "MNN/MNN-Sana-Edit-V2"
         const val MODEL_SCOPE_API = "https://modelscope.cn/api/v1"
         const val MODEL_MARKER = ".download-complete"
         const val CONNECT_TIMEOUT_MS = 30_000
