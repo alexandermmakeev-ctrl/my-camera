@@ -3,6 +3,7 @@ package com.example.mycamera
 import android.Manifest
 import android.content.ContentValues
 import android.content.Intent
+import android.content.ActivityNotFoundException
 import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
@@ -41,6 +42,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -577,6 +579,8 @@ class MainActivity : ComponentActivity() {
             } catch (error: InterruptedException) {
                 Thread.currentThread().interrupt()
                 toast("Настройка стабилизации прервана")
+            } catch (error: CancellationException) {
+                toast("Камера изменилась до применения стабилизации")
             }
         }, ContextCompat.getMainExecutor(this))
     }
@@ -703,9 +707,9 @@ class MainActivity : ComponentActivity() {
             setDataAndType(uri, "image/*")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        if (intent.resolveActivity(packageManager) != null) {
+        try {
             startActivity(intent)
-        } else {
+        } catch (error: ActivityNotFoundException) {
             photoPicker.launch("image/*")
         }
     }
