@@ -699,7 +699,9 @@ class MainActivity : ComponentActivity() {
         ) {
             bitmap
         } else {
-            BitmapFactory.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, transform, true)
+            android.graphics.Bitmap.createBitmap(
+                bitmap, 0, 0, bitmap.width, bitmap.height, transform, true
+            )
         }
         try {
             FileOutputStream(file, false).use { output ->
