@@ -144,29 +144,49 @@ class MainActivity : ComponentActivity() {
             ) {
                 return@mapNotNull null
             }
-            val focalLength = characteristics.get(
-                CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS
-            )?.firstOrNull() ?: return@mapNotNull null
-            val sensorWidth = characteristics.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
-                ?.width ?: return@mapNotNull null
-            val equivalentFocalLength = focalLength * 36f / sensorWidth
-            Lens(
-                id = cameraId,
-                equivalentFocalLength = equivalentFocalLength,
-                selector = selectorForCameraId(cameraId)
-            )
-        }.distinctBy { it.id }.sortedBy { it.equivalentFocalLength }
+            val physicalIds = characteristics.physicalCameraIds
+            if (physicalIds.isEmpty()) {
+                listOfNotNull(createLens(cameraId, null, characteristics))
+            } else {
+                physicalIds.mapNotNull { physicalId ->
+                    createLens(
+                        cameraId,
+                        physicalId,
+                        manager.getCameraCharacteristics(physicalId)
+                    )
+                }
+            }
+        }.flatten().distinctBy { it.id }.sortedBy { it.equivalentFocalLength }
 
         selectedLensId = primaryLens()?.id
         rebuildLensControls()
     }
 
-    private fun selectorForCameraId(cameraId: String) =
-        CameraSelector.Builder()
+    private fun createLens(
+        cameraId: String,
+        physicalCameraId: String?,
+        characteristics: CameraCharacteristics
+    ): Lens? {
+        val focalLength = characteristics.get(
+            CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS
+        )?.firstOrNull() ?: return null
+        val sensorWidth = characteristics.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            ?.width ?: return null
+        val equivalentFocalLength = focalLength * 36f / sensorWidth
+        val selectorBuilder = CameraSelector.Builder()
             .addCameraFilter { infos ->
                 infos.filter { Camera2CameraInfo.from(it).cameraId == cameraId }
             }
-            .build()
+        if (physicalCameraId != null) {
+            selectorBuilder.setPhysicalCameraId(physicalCameraId)
+        }
+        return Lens(
+            id = "$cameraId:${physicalCameraId ?: "logical"}",
+            physicalCameraId = physicalCameraId,
+            equivalentFocalLength = equivalentFocalLength,
+            selector = selectorBuilder.build()
+        )
+    }
 
     private fun createCameraScreen(): View {
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
@@ -546,11 +566,7 @@ class MainActivity : ComponentActivity() {
 
     private fun toggleStabilization() {
         val activeCamera = boundCamera ?: return
-        val stabilizationModes = activeCamera.cameraInfo.let {
-            Camera2CameraInfo.from(it).getCameraCharacteristic(
-                CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION
-            )
-        }
+        val stabilizationModes = getStabilizationModes(activeCamera)
         val supportsOis = stabilizationModes?.contains(
             CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
         ) == true
@@ -586,16 +602,24 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateStabilizationAvailability() {
-        val modes = boundCamera?.cameraInfo?.let {
-            Camera2CameraInfo.from(it).getCameraCharacteristic(
-                CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION
-            )
-        }
+        val modes = boundCamera?.let(::getStabilizationModes)
         val available = modes?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
         stabilizationButton.isEnabled = available
         stabilizationButton.alpha = if (available) 1f else 0.4f
         if (!available) isStabilizationOn = false
         updateStabilizationButton()
+    }
+
+    private fun getStabilizationModes(camera: Camera): IntArray? {
+        val physicalCameraId = backLenses.firstOrNull { it.id == selectedLensId }?.physicalCameraId
+        if (physicalCameraId != null) {
+            return getSystemService(android.hardware.camera2.CameraManager::class.java)
+                .getCameraCharacteristics(physicalCameraId)
+                .get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+        }
+        return Camera2CameraInfo.from(camera.cameraInfo).getCameraCharacteristic(
+            CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION
+        )
     }
 
     private fun updateStabilizationButton() {
@@ -773,6 +797,7 @@ class MainActivity : ComponentActivity() {
 
     private data class Lens(
         val id: String,
+        val physicalCameraId: String?,
         val equivalentFocalLength: Float,
         val selector: CameraSelector
     )
